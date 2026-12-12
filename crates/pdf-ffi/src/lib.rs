@@ -1,9 +1,10 @@
 //! C ABI di `PdfAlma`: unico contratto verso server, desktop, web e mobile.
 //!
 //! Nessuna funzione di questa crate può propagare un panico oltre il confine C:
-//! ogni entry point intercetta i panici con `catch_unwind` e restituisce uno
-//! stato esplicito. I messaggi leggibili vivono in un thread-local e sono
-//! validi fino alla chiamata successiva che li sostituisce o li azzera.
+//! ogni entry point intercetta i panici con `catch_unwind` e mantiene il proprio
+//! contratto con un fallback sicuro (stato esplicito, stringa statica o no-op).
+//! I messaggi leggibili vivono in un thread-local e sono validi fino alla
+//! chiamata successiva che li sostituisce o li azzera.
 
 use core::ffi::c_char;
 use std::cell::RefCell;
@@ -14,6 +15,9 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 ///
 /// Deve restare allineata alla versione del workspace: un test lo verifica.
 const VERSION_TEXT: &CStr = c"0.1.0";
+
+/// Testo statico restituito da [`pdfalma_last_error`] se lo stato non è leggibile.
+const UNAVAILABLE_STATE_TEXT: &CStr = c"errore interno: stato dell'errore non disponibile";
 
 /// Esito di una chiamata della C ABI; i valori interi sono parte del contratto.
 #[repr(C)]
@@ -52,30 +56,55 @@ thread_local! {
 /// Restituisce la versione della ABI come stringa statica e terminata da NUL.
 ///
 /// Il puntatore non è mai nullo e resta valido per tutta la durata del processo.
+/// Un panico interno non cambia il risultato: viene restituita comunque
+/// `VERSION_TEXT`, che è costante e quindi sempre valida.
 #[no_mangle]
 pub extern "C" fn pdfalma_version() -> *const c_char {
-    VERSION_TEXT.as_ptr()
+    if let Ok(pointer) = catch_unwind(AssertUnwindSafe(|| VERSION_TEXT.as_ptr())) {
+        pointer
+    } else {
+        VERSION_TEXT.as_ptr()
+    }
 }
 
 /// Restituisce l'ultimo messaggio del thread corrente, o NULL se non c'è errore.
 ///
 /// Il puntatore resta valido fino alla chiamata successiva che sostituisce o
-/// azzera l'errore sullo stesso thread.
+/// azzera l'errore sullo stesso thread. Se lo stato thread-locale non è
+/// leggibile (panico intercettato al confine), restituisce una stringa statica
+/// di errore: `NULL` significa sempre e solo "nessun errore".
 #[no_mangle]
 pub extern "C" fn pdfalma_last_error() -> *const c_char {
-    LAST_ERROR.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .map_or(std::ptr::null(), |text| text.as_ptr())
-    })
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        LAST_ERROR.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .map_or(std::ptr::null(), |text| text.as_ptr())
+        })
+    }));
+
+    if let Ok(pointer) = outcome {
+        pointer
+    } else {
+        UNAVAILABLE_STATE_TEXT.as_ptr()
+    }
 }
 
 /// Azzera l'ultimo messaggio del thread corrente.
+///
+/// Se lo stato thread-locale non è scrivibile (panico intercettato al confine)
+/// la chiamata è un no-op: l'errore precedente resta invariato.
 #[no_mangle]
 pub extern "C" fn pdfalma_clear_error() {
-    LAST_ERROR.with(|slot| {
-        *slot.borrow_mut() = None;
-    });
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        LAST_ERROR.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }));
+
+    if outcome.is_err() {
+        // Il contratto `void` non ha un canale per segnalare il panico.
+    }
 }
 
 /// Valida il magic number `%PDF-x.y`; nessun oggetto PDF viene interpretato.
@@ -116,17 +145,101 @@ fn record_error(message: &str) {
         return;
     };
 
-    LAST_ERROR.with(|slot| {
-        *slot.borrow_mut() = Some(text);
-    });
+    // Anche la scrittura dell'errore non deve poter propagare un panico a C.
+    let _outcome = catch_unwind(AssertUnwindSafe(|| {
+        LAST_ERROR.with(|slot| {
+            *slot.borrow_mut() = Some(text);
+        });
+    }));
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        pdfalma_check_header, pdfalma_clear_error, pdfalma_last_error, pdfalma_version, Status,
+        pdfalma_check_header, pdfalma_clear_error, pdfalma_last_error, pdfalma_version,
+        record_error, Status, LAST_ERROR, UNAVAILABLE_STATE_TEXT, VERSION_TEXT,
     };
     use std::ffi::CStr;
+
+    #[test]
+    fn version_is_stable_and_valid_across_calls() {
+        // Arrange
+        let first = pdfalma_version();
+
+        // Act
+        let _ = unsafe { pdfalma_check_header(b"hello".as_ptr(), 5) };
+        let second = pdfalma_version();
+
+        // Assert
+        assert!(!first.is_null());
+        assert_eq!(first, second);
+        assert_eq!(unsafe { CStr::from_ptr(second) }, VERSION_TEXT);
+    }
+
+    #[test]
+    fn last_error_returns_static_fallback_when_state_is_borrowed() {
+        // Arrange
+        pdfalma_clear_error();
+
+        // Act
+        let pointer = LAST_ERROR.with(|slot| {
+            let _guard = slot.borrow_mut();
+            pdfalma_last_error()
+        });
+
+        // Assert
+        assert_eq!(unsafe { CStr::from_ptr(pointer) }, UNAVAILABLE_STATE_TEXT);
+    }
+
+    #[test]
+    fn clear_error_is_noop_when_state_is_borrowed() {
+        // Arrange
+        record_error("errore di prova");
+
+        // Act
+        LAST_ERROR.with(|slot| {
+            let _guard = slot.borrow_mut();
+            pdfalma_clear_error();
+        });
+
+        // Assert
+        let message = unsafe { CStr::from_ptr(pdfalma_last_error()) };
+        assert!(message.to_str().unwrap().contains("errore di prova"));
+    }
+
+    #[test]
+    fn last_error_recovers_after_caught_panic() {
+        // Arrange
+        pdfalma_clear_error();
+        LAST_ERROR.with(|slot| {
+            let _guard = slot.borrow_mut();
+            let _ = pdfalma_last_error();
+        });
+
+        // Act
+        let pointer = pdfalma_last_error();
+
+        // Assert
+        assert!(pointer.is_null());
+    }
+
+    #[test]
+    fn check_header_keeps_status_and_previous_error_when_state_is_borrowed() {
+        // Arrange
+        record_error("errore precedente");
+        let data = b"hello";
+
+        // Act
+        let status = LAST_ERROR.with(|slot| {
+            let _guard = slot.borrow_mut();
+            unsafe { pdfalma_check_header(data.as_ptr(), data.len()) }
+        });
+
+        // Assert
+        assert_eq!(status, Status::InvalidHeader);
+        let message = unsafe { CStr::from_ptr(pdfalma_last_error()) };
+        assert!(message.to_str().unwrap().contains("errore precedente"));
+    }
 
     #[test]
     fn version_returns_nul_terminated_package_version() {

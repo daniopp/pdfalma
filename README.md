@@ -52,9 +52,9 @@ Regole di strato:
 
 | Funzione | Contratto |
 |---|---|
-| `const char *pdfalma_version(void)` | Stringa statica `MAJOR.MINOR.PATCH` terminata da NUL. Mai `NULL`, valida per tutto il processo. |
-| `const char *pdfalma_last_error(void)` | Ultimo messaggio del **thread corrente**, o `NULL` se non c'è errore. Valido fino alla prossima chiamata che lo sostituisce o lo azzera **sullo stesso thread**. |
-| `void pdfalma_clear_error(void)` | Azzera il messaggio del thread corrente. |
+| `const char *pdfalma_version(void)` | Stringa statica `MAJOR.MINOR.PATCH` terminata da NUL. Mai `NULL`, valida per tutto il processo, anche se un panico interno viene intercettato. |
+| `const char *pdfalma_last_error(void)` | Ultimo messaggio del **thread corrente**, o `NULL` se non c'è errore. Valido fino alla prossima chiamata che lo sostituisce o lo azzera **sullo stesso thread**. In caso di panico interno restituisce una stringa statica di errore: `NULL` significa sempre e solo "nessun errore". |
+| `void pdfalma_clear_error(void)` | Azzera il messaggio del thread corrente; se lo stato non è scrivibile (panico interno intercettato) è un no-op e l'errore precedente resta invariato. |
 | `pdfalma_status pdfalma_check_header(const uint8_t *data, size_t len)` | Valida il solo magic number `%PDF-x.y`. `data` non deve essere `NULL`; con `len == 0` risponde `PDFALMA_TRUNCATED`. |
 
 Note di contratto:
@@ -62,8 +62,10 @@ Note di contratto:
 - I **codici di stato** (`pdfalma_status`) sono il contratto leggibile dalle macchine e
   non cambiano significato tra le versioni. I messaggi di `pdfalma_last_error` sono
   testi italiani pensati per un umano: **non vanno parsati**.
-- Ogni entry point intercetta i panici con `catch_unwind` e risponde
-  `PDFALMA_INTERNAL_ERROR`: nessun `abort` o UB può arrivare al chiamante C.
+- **Ogni** entry point C intercetta i panici con `catch_unwind` e nessun panico attraversa
+  il confine: le funzioni con stato dichiarato (`pdfalma_check_header`) rispondono
+  `PDFALMA_INTERNAL_ERROR`, quelle che restituiscono stringhe mantengono il contratto con
+  un valore statico di fallback, `pdfalma_clear_error` diventa un no-op.
 - Le stringhe restituite sono "borrowed": chi chiama non deve liberarle, ma non deve
   nemmeno conservarne il puntatore oltre il tempo documentato.
 - Il contenimento dei panici assume `panic = "unwind"` (default di Cargo): con
