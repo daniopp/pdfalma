@@ -1,0 +1,163 @@
+# PdfAlma
+
+**Stato: Fase 0 — scaffold.** Questo repository contiene solo lo scheletro compilabile
+(core Rust + C ABI + CI + smoke test). **Non è ancora un parser PDF**: l'unica cosa
+che sa fare è riconoscere il magic number `%PDF-x.y`. Nessun oggetto, stream, font o
+pagina viene interpretato. Il README sarà aggiornato fase per fase, senza anticipare
+funzionalità che non esistono.
+
+Progetto di studio, licenza `MIT OR Apache-2.0`, manutenuto da [daniopp](https://github.com/daniopp).
+
+## Scopo
+
+PdfAlma vuole diventare una libreria PDF in Rust puro con un **unico contratto binario
+(C ABI) verso tutti i client**: server, desktop, web (WASM) e mobile. Il core resta
+`no_std` e senza dipendenze, così lo stesso codice può girare su un backend, in un
+`staticlib` linkato a un'app nativa, o compilato a WASM per il browser.
+
+Il livello dichiarato è **studio**: l'obiettivo è capire il formato PDF implementandolo
+da zero e documentando le scelte, non competere con i motori maturi elencati più sotto.
+
+## Architettura
+
+```
+            ┌──────────────────────────────┐
+            │  client: server, desktop,    │
+            │  web (WASM), mobile           │
+            └──────────────┬───────────────┘
+                           │ C ABI stabile (include/pdfalma.h)
+            ┌──────────────▼───────────────┐
+            │  crates/pdf-ffi              │  std: TLS per last_error,
+            │  staticlib + cdylib + rlib   │  catch_unwind al confine
+            └──────────────┬───────────────┘
+                           │ API Rust pura
+            ┌──────────────▼───────────────┐
+            │  crates/pdf-core             │  #![no_std]
+            │  parsing, zero dipendenze    │  #![forbid(unsafe_code)]
+            └──────────────────────────────┘
+```
+
+Regole di strato:
+
+- **`pdf-core`** — logica PDF, `#![no_std]`, `#![forbid(unsafe_code)]`, nessuna
+  dipendenza esterna, errori tipizzati senza allocazione. Qui vive tutto ciò che è
+  portabile.
+- **`pdf-ffi`** — sottile, non prende decisioni di parsing: converte errori in codici
+  C, gestisce il messaggio d'errore per thread e impedisce che un panico attraversi il
+  confine C. È l'unico punto in cui serve `std`.
+- I binding futuri (JNI, N-API, WASM, Swift/Kotlin) si generano **sopra la C ABI**,
+  non duplicando logica.
+
+### C ABI (Fase 0)
+
+| Funzione | Contratto |
+|---|---|
+| `const char *pdfalma_version(void)` | Stringa statica `MAJOR.MINOR.PATCH` terminata da NUL. Mai `NULL`, valida per tutto il processo. |
+| `const char *pdfalma_last_error(void)` | Ultimo messaggio del **thread corrente**, o `NULL` se non c'è errore. Valido fino alla prossima chiamata che lo sostituisce o lo azzera **sullo stesso thread**. |
+| `void pdfalma_clear_error(void)` | Azzera il messaggio del thread corrente. |
+| `pdfalma_status pdfalma_check_header(const uint8_t *data, size_t len)` | Valida il solo magic number `%PDF-x.y`. `data` non deve essere `NULL`; con `len == 0` risponde `PDFALMA_TRUNCATED`. |
+
+Note di contratto:
+
+- I **codici di stato** (`pdfalma_status`) sono il contratto leggibile dalle macchine e
+  non cambiano significato tra le versioni. I messaggi di `pdfalma_last_error` sono
+  testi italiani pensati per un umano: **non vanno parsati**.
+- Ogni entry point intercetta i panici con `catch_unwind` e risponde
+  `PDFALMA_INTERNAL_ERROR`: nessun `abort` o UB può arrivare al chiamante C.
+- Le stringhe restituite sono "borrowed": chi chiama non deve liberarle, ma non deve
+  nemmeno conservarne il puntatore oltre il tempo documentato.
+- Il contenimento dei panici assume `panic = "unwind"` (default di Cargo): con
+  `panic = "abort"` non esiste punto di cattura e il processo terminerebbe.
+
+## Struttura del repository
+
+```
+Cargo.toml                  workspace (resolver 2, edition 2021)
+crates/pdf-core/            core no_std: versione, errori, validazione header
+crates/pdf-ffi/             C ABI (libpdfalma_ffi: staticlib, cdylib, rlib)
+include/pdfalma.h           header C pubblico, da tenere allineato alla ABI
+examples/c-smoke/main.c     consumer C minimale, usato anche dalla CI
+.github/workflows/ci.yml    fmt, clippy, test, build release e smoke C
+```
+
+## Build e verifica
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --workspace --release
+
+gcc -std=c11 -Wall -Wextra -Werror -I include \
+    examples/c-smoke/main.c target/release/libpdfalma_ffi.a \
+    -lpthread -ldl -lm -o /tmp/pdfalma-c-smoke
+/tmp/pdfalma-c-smoke
+```
+
+Output atteso dello smoke (estratto):
+
+```
+pdfalma 0.1.0
+ok   header valido            status=0
+ok   nessun errore dopo ok
+ok   header troncato          status=2
+ok   header non valido        status=3
+ok   last_error popolato
+     last_error: header non valido: atteso il prefisso %PDF-x.y
+ok   puntatore nullo          status=1
+ok   last_error azzerato
+
+smoke C: ok
+```
+
+## Roadmap
+
+| Fase | Contenuto | Stato |
+|---|---|---|
+| 0 | Scaffold: core no_std, C ABI, header C, CI, smoke C | **completata** |
+| 1 | Parser: lessico, oggetti, xref (classica e stream), trailer | pianificata |
+| 2 | Writer: riscrittura e salvataggio incrementale | pianificata |
+| 3 | Content stream e testo: operatori, estrazione testo, encoding | pianificata |
+| 4 | Rendering: rasterizzazione via [hayro](https://github.com/LaurenzV/hayro) | pianificata |
+| 5 | Editing e form: annotazioni, AcroForm, merge/split | pianificata |
+| 6 | Crypto e firme: AES/RC4, firme digitali | pianificata |
+| 7 | Binding: WASM, JVM, Node, iOS/Android sopra la C ABI | pianificata |
+
+## Riferimenti e regola clean-room
+
+PdfAlma è **clean-room**: dai progetti elencati si studiano *concetti, architetture e
+scelte di formato*, mai il codice. Nessuna riga viene copiata, tradotta o adattata —
+in particolare da progetti AGPL/GPL (MuPDF, Poppler, iText), la cui licenza
+contaminerebbe questo repository. La specifica di riferimento è ISO 32000 e la
+documentazione pubblica del formato.
+
+| Progetto | Licenza | Cosa si studia (solo concetti) |
+|---|---|---|
+| [MuPDF](https://mupdf.com/) | AGPL-3.0 | Architettura documento/pagina, ciclo di interpretazione dei content stream, priorità fra velocità e fedeltà. |
+| [PDFium](https://pdfium.googlesource.com/pdfium/) | BSD-3-Clause | Separazione netta fra parser e rendering, difese contro file ostili, API C come confine stabile. |
+| [Poppler](https://poppler.freedesktop.org/) | GPL-2.0/3.0 | Modello documentale, recupero di xref danneggiate, gestione font e testo per pagina. |
+| [pdf.js](https://github.com/mozilla/pdf.js) | Apache-2.0 | Parsing incrementale e con memoria limitata, gestione asincrona, rendering su canvas. |
+| [QPDF](https://github.com/qpdf/qpdf) | Apache-2.0 | Normalizzazione e riscrittura della struttura, gestione conservativa di stream e xref, validazione. |
+| [pypdf](https://github.com/py-pdf/pypdf) | BSD-3-Clause | API documentale ad alto livello, merge/split, gestione form e allegati. |
+| [pikepdf](https://github.com/pikepdf/pikepdf) | MPL-2.0 | Binding di alto livello su un motore C++, object model condiviso fra linguaggi. |
+| [PDFBox](https://pdfbox.apache.org/) | Apache-2.0 | Completezza dell'API, gestione font, crittografia, casi limite dei form. |
+| [iText](https://itextpdf.com/) | AGPL-3.0 / commerciale | Modello di layout e composizione, firme digitali, gestione documentale enterprise. |
+| [pdfcpu](https://github.com/pdfcpu/pdfcpu) | Apache-2.0 | Validazione e profili di conformità, modello "CLI first" con API interna riusabile. |
+| [lopdf](https://github.com/J-F-Liu/lopdf) | MIT | Modello dati idiomatico in Rust per oggetti e documenti PDF. |
+| [krilla](https://github.com/typst/krilla) | Apache-2.0 | Generazione di PDF in Rust: struttura di writer, font subsetting, output validato. |
+| [hayro](https://github.com/LaurenzV/hayro) | Apache-2.0 | Rendering PDF in Rust puro, API minimale, uso di font e immagini senza C. |
+| [PdfCraft](https://github.com/PdfCraft/PdfCraft) | MIT OR Apache-2.0 | Organizzazione di un editor PDF recente in Rust: workspace multi-crate, separazione UI/core. |
+
+La tabella è un elenco di *idee da cui imparare*, non di dipendenze: PdfAlma non
+linka né include codice di questi progetti.
+
+## Licenza
+
+Distribuito con doppia licenza, a scelta:
+
+- [MIT](LICENSE-MIT)
+- [Apache-2.0](LICENSE-APACHE-2.0)
+
+Salvo dichiarazione contraria, ogni contributo è accettato con le stesse licenze.
+
+Copyright 2026 daniopp.

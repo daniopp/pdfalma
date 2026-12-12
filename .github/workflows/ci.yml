@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust (fmt, clippy, test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Installa toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Formattazione
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace
+
+  c-smoke:
+    name: Smoke C (staticlib)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Installa toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build staticlib (release)
+        run: cargo build --workspace --release
+
+      - name: Compila e esegue il consumer C
+        run: |
+          gcc -std=c11 -Wall -Wextra -Werror -I include \
+            examples/c-smoke/main.c \
+            target/release/libpdfalma_ffi.a \
+            -lpthread -ldl -lm \
+            -o "$RUNNER_TEMP/pdfalma-c-smoke"
+          "$RUNNER_TEMP/pdfalma-c-smoke"

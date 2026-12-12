@@ -1,0 +1,19 @@
+[package]
+name = "pdf-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "C ABI di PdfAlma: contratto unico verso tutti i client"
+
+[lib]
+name = "pdfalma_ffi"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+pdf-core.workspace = true
+
+[lints]
+workspace = true
