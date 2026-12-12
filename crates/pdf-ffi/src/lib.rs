@@ -35,6 +35,8 @@ pub enum Status {
     Unsupported = 4,
     /// Errore interno, incluso un panico intercettato al confine C.
     InternalError = 5,
+    /// Parsing fallito: input non valido o costrutto non supportato.
+    ParseError = 6,
 }
 
 impl From<pdf_core::Error> for Status {
@@ -43,6 +45,14 @@ impl From<pdf_core::Error> for Status {
             pdf_core::Error::UnexpectedEndOfInput => Self::Truncated,
             pdf_core::Error::InvalidHeader => Self::InvalidHeader,
             pdf_core::Error::Unsupported => Self::Unsupported,
+            pdf_core::Error::Syntax
+            | pdf_core::Error::InvalidXref
+            | pdf_core::Error::MissingObject
+            | pdf_core::Error::MissingRoot
+            | pdf_core::Error::Encrypted
+            | pdf_core::Error::UnsupportedFilter
+            | pdf_core::Error::UnsupportedPredictor
+            | pdf_core::Error::LimitExceeded => Self::ParseError,
             _ => Self::InternalError,
         }
     }
@@ -139,8 +149,129 @@ pub unsafe extern "C" fn pdfalma_check_header(data: *const u8, len: usize) -> St
     }
 }
 
+/// Handle opaco a un documento PDF aperto.
+///
+/// Il chiamante C vede solo un puntatore: la struttura non è ispezionabile.
+#[allow(non_camel_case_types)]
+pub struct pdfalma_document {
+    document: pdf_core::Document,
+}
+
+/// Apre un documento dai byte in memoria e scrive l'handle in `out_document`.
+///
+/// In caso di errore `*out_document` resta `NULL` e `pdfalma_last_error`
+/// contiene il dettaglio. L'handle va chiuso con [`pdfalma_document_close`].
+///
+/// # Safety
+///
+/// Se `len` è maggiore di zero, `data` deve puntare a `len` byte leggibili;
+/// `out_document` deve puntare a memoria scrivibile.
+#[no_mangle]
+pub unsafe extern "C" fn pdfalma_document_open(
+    data: *const u8,
+    len: usize,
+    out_document: *mut *mut pdfalma_document,
+) -> Status {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if out_document.is_null() {
+            record_error("argomento non valido: puntatore al risultato nullo");
+            return Status::InvalidArgument;
+        }
+        // SAFETY: `out_document` non è nullo e il chiamante garantisce la scrittura.
+        unsafe { *out_document = std::ptr::null_mut() };
+
+        if data.is_null() {
+            record_error("argomento non valido: puntatore ai dati nullo");
+            return Status::InvalidArgument;
+        }
+
+        // SAFETY: il contratto della funzione garantisce `len` byte leggibili.
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+        match pdf_core::Document::parse(bytes, pdf_core::Limits::default()) {
+            Ok(document) => {
+                let handle = Box::into_raw(Box::new(pdfalma_document { document }));
+                // SAFETY: `out_document` è stato validato sopra.
+                unsafe { *out_document = handle };
+                Status::Ok
+            }
+            Err(error) => {
+                record_error(&error.to_string());
+                Status::ParseError
+            }
+        }
+    }));
+
+    if let Ok(status) = outcome {
+        status
+    } else {
+        record_error("errore interno: panico intercettato al confine C");
+        Status::InternalError
+    }
+}
+
+/// Scrive in `out_count` il numero di oggetti indiretti del documento.
+///
+/// # Safety
+///
+/// `document` deve essere un handle di [`pdfalma_document_open`] non ancora
+/// chiuso; `out_count` deve puntare a memoria scrivibile.
+#[no_mangle]
+pub unsafe extern "C" fn pdfalma_document_object_count(
+    document: *const pdfalma_document,
+    out_count: *mut u64,
+) -> Status {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if document.is_null() || out_count.is_null() {
+            record_error("argomento non valido: handle o puntatore al conteggio nullo");
+            return Status::InvalidArgument;
+        }
+
+        // SAFETY: handle valido e non chiuso per contratto.
+        let document = unsafe { &*document };
+        let Ok(count) = u64::try_from(document.document.object_count()) else {
+            record_error("errore interno: conteggio oggetti fuori intervallo");
+            return Status::InternalError;
+        };
+
+        // SAFETY: `out_count` è stato validato sopra.
+        unsafe { *out_count = count };
+        Status::Ok
+    }));
+
+    if let Ok(status) = outcome {
+        status
+    } else {
+        record_error("errore interno: panico intercettato al confine C");
+        Status::InternalError
+    }
+}
+
+/// Chiude il documento e libera l'handle; `NULL` è un no-op riuscito.
+///
+/// # Safety
+///
+/// `document` deve provenire da [`pdfalma_document_open`] e non deve essere
+/// stato già chiuso: dopo la chiamata il puntatore non è più valido.
+#[no_mangle]
+pub unsafe extern "C" fn pdfalma_document_close(document: *mut pdfalma_document) -> Status {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if document.is_null() {
+            return Status::Ok;
+        }
+        // SAFETY: handle restituito da `pdfalma_document_open` e chiuso una volta.
+        drop(unsafe { Box::from_raw(document) });
+        Status::Ok
+    }));
+
+    if let Ok(status) = outcome {
+        status
+    } else {
+        record_error("errore interno: panico intercettato al confine C");
+        Status::InternalError
+    }
+}
+
 fn record_error(message: &str) {
-    // Un messaggio con NUL interno è impossibile: i testi sono costanti interne.
     let Ok(text) = CString::new(message) else {
         return;
     };
@@ -156,7 +287,8 @@ fn record_error(message: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        pdfalma_check_header, pdfalma_clear_error, pdfalma_last_error, pdfalma_version,
+        pdfalma_check_header, pdfalma_clear_error, pdfalma_document_close,
+        pdfalma_document_object_count, pdfalma_document_open, pdfalma_last_error, pdfalma_version,
         record_error, Status, LAST_ERROR, UNAVAILABLE_STATE_TEXT, VERSION_TEXT,
     };
     use std::ffi::CStr;
@@ -337,5 +469,137 @@ mod tests {
 
         // Assert
         assert!(pdfalma_last_error().is_null());
+    }
+
+    /// PDF minimo (2 oggetti) costruito in codice, con offset xref calcolati.
+    fn minimal_pdf() -> Vec<u8> {
+        let bodies: [&[u8]; 2] = [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [] /Count 0 >>",
+        ];
+
+        let mut buffer: Vec<u8> = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (index, body) in bodies.iter().enumerate() {
+            offsets.push(buffer.len());
+            buffer.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+            buffer.extend_from_slice(body);
+            buffer.extend_from_slice(b"\nendobj\n");
+        }
+
+        let xref = buffer.len();
+        buffer.extend_from_slice(format!("xref\n0 {}\n", bodies.len() + 1).as_bytes());
+        buffer.extend_from_slice(b"0000000000 65535 f \n");
+        for offset in &offsets {
+            buffer.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        buffer.extend_from_slice(b"trailer\n<< /Size 3 /Root 1 0 R >>\n");
+        buffer.extend_from_slice(format!("startxref\n{xref}\n%%EOF\n").as_bytes());
+        buffer
+    }
+
+    #[test]
+    fn document_open_count_close_roundtrip_returns_statuses() {
+        // Arrange
+        let bytes = minimal_pdf();
+        let mut document: *mut super::pdfalma_document = std::ptr::null_mut();
+        let mut count = 0_u64;
+
+        // Act
+        let open = unsafe { pdfalma_document_open(bytes.as_ptr(), bytes.len(), &mut document) };
+        let counted = unsafe { pdfalma_document_object_count(document, &mut count) };
+        let closed = unsafe { pdfalma_document_close(document) };
+
+        // Assert
+        assert_eq!(open, Status::Ok);
+        assert!(!document.is_null());
+        assert_eq!(counted, Status::Ok);
+        assert_eq!(count, 2);
+        assert_eq!(closed, Status::Ok);
+    }
+
+    #[test]
+    fn document_open_with_null_out_returns_invalid_argument() {
+        // Arrange
+        let bytes = minimal_pdf();
+
+        // Act
+        let status =
+            unsafe { pdfalma_document_open(bytes.as_ptr(), bytes.len(), std::ptr::null_mut()) };
+
+        // Assert
+        assert_eq!(status, Status::InvalidArgument);
+    }
+
+    #[test]
+    fn document_open_with_null_data_returns_invalid_argument_and_null_handle() {
+        // Arrange
+        let mut document: *mut super::pdfalma_document =
+            std::ptr::NonNull::<super::pdfalma_document>::dangling().as_ptr();
+
+        // Act
+        let status = unsafe { pdfalma_document_open(std::ptr::null(), 0, &mut document) };
+
+        // Assert
+        assert_eq!(status, Status::InvalidArgument);
+        assert!(document.is_null());
+    }
+
+    #[test]
+    fn document_open_invalid_input_returns_parse_error_with_last_error() {
+        // Arrange
+        pdfalma_clear_error();
+        let bytes = b"not a pdf";
+        let mut document: *mut super::pdfalma_document = std::ptr::null_mut();
+
+        // Act
+        let status = unsafe { pdfalma_document_open(bytes.as_ptr(), bytes.len(), &mut document) };
+
+        // Assert
+        assert_eq!(status, Status::ParseError);
+        assert!(document.is_null());
+        let message = unsafe { CStr::from_ptr(pdfalma_last_error()) };
+        assert!(message.to_str().unwrap().contains("header"));
+    }
+
+    #[test]
+    fn document_object_count_with_null_handle_returns_invalid_argument() {
+        // Arrange
+        let mut count = 0_u64;
+
+        // Act
+        let status = unsafe { pdfalma_document_object_count(std::ptr::null(), &mut count) };
+
+        // Assert
+        assert_eq!(status, Status::InvalidArgument);
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn document_object_count_with_null_out_returns_invalid_argument() {
+        // Arrange
+        let bytes = minimal_pdf();
+        let mut document: *mut super::pdfalma_document = std::ptr::null_mut();
+        let opened = unsafe { pdfalma_document_open(bytes.as_ptr(), bytes.len(), &mut document) };
+
+        // Act
+        let status = unsafe { pdfalma_document_object_count(document, std::ptr::null_mut()) };
+
+        // Assert
+        assert_eq!(opened, Status::Ok);
+        assert_eq!(status, Status::InvalidArgument);
+        assert_eq!(unsafe { pdfalma_document_close(document) }, Status::Ok);
+    }
+
+    #[test]
+    fn document_close_null_returns_ok() {
+        // Arrange
+        let document: *mut super::pdfalma_document = std::ptr::null_mut();
+
+        // Act
+        let status = unsafe { pdfalma_document_close(document) };
+
+        // Assert
+        assert_eq!(status, Status::Ok);
     }
 }
