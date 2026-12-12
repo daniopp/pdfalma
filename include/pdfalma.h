@@ -29,10 +29,11 @@ typedef enum pdfalma_status {
 /* Stringa statica terminata da NUL, mai NULL, valida per tutto il processo. */
 const char *pdfalma_version(void);
 
-/* Messaggio dell'ultimo errore del thread corrente, o NULL se assente. */
+/* Messaggio dell'ultimo errore del thread corrente, o NULL se assente.
+ * In caso di panico interno restituisce una stringa statica di errore. */
 const char *pdfalma_last_error(void);
 
-/* Azzera il messaggio del thread corrente. */
+/* Azzera il messaggio del thread corrente; no-op se lo stato non è scrivibile. */
 void pdfalma_clear_error(void);
 
 /* Valida solo il magic number %PDF-x.y; nessun oggetto PDF viene interpretato. */
