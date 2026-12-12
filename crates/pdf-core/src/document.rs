@@ -2,8 +2,9 @@
 
 use crate::limits::Limits;
 use crate::object::{Dictionary, Object, Reference};
-use crate::{check_header, parser, xref, Error, HeaderVersion};
+use crate::{check_header, parser, writer, xref, Error, HeaderVersion};
 use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 
 /// Documento PDF aperto in memoria.
 ///
@@ -63,6 +64,16 @@ impl Document {
         self.header
     }
 
+    /// Serializza il documento in un PDF autonomo con xref classica.
+    ///
+    /// L'output è deterministico e indipendente dall'input originale: gli
+    /// stream conservano i byte grezzi e il trailer perde `Size`, `Prev`,
+    /// `XRefStm` ed `Encrypt`.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        writer::to_bytes(self)
+    }
+
     /// Numero di oggetti indiretti in uso.
     #[must_use]
     pub fn object_count(&self) -> usize {
@@ -85,5 +96,21 @@ impl Document {
     #[must_use]
     pub fn trailer(&self) -> &Dictionary {
         &self.trailer
+    }
+
+    pub(crate) const fn header(&self) -> HeaderVersion {
+        self.header
+    }
+
+    pub(crate) fn objects(&self) -> &BTreeMap<Reference, Object> {
+        &self.objects
+    }
+
+    pub(crate) fn trailer_dictionary(&self) -> &Dictionary {
+        &self.trailer
+    }
+
+    pub(crate) const fn root(&self) -> Reference {
+        self.root
     }
 }

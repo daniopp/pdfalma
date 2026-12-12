@@ -14,7 +14,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 /// Versione della ABI in formato `MAJOR.MINOR.PATCH`, terminata da NUL.
 ///
 /// Deve restare allineata alla versione del workspace: un test lo verifica.
-const VERSION_TEXT: &CStr = c"0.1.0";
+const VERSION_TEXT: &CStr = c"0.2.0";
 
 /// Testo statico restituito da [`pdfalma_last_error`] se lo stato non è leggibile.
 const UNAVAILABLE_STATE_TEXT: &CStr = c"errore interno: stato dell'errore non disponibile";
@@ -271,6 +271,93 @@ pub unsafe extern "C" fn pdfalma_document_close(document: *mut pdfalma_document)
     }
 }
 
+/// Riscrive il documento in un PDF autonomo con xref classica.
+///
+/// Scrive in `out_data`/`out_len` un buffer posseduto dal chiamante: va liberato
+/// con [`pdfalma_buffer_free`] passando lo stesso `len`, e resta valido anche
+/// dopo [`pdfalma_document_close`]. In errore entrambi gli out-param sono azzerati.
+///
+/// # Safety
+///
+/// `document` deve essere un handle di [`pdfalma_document_open`] non ancora
+/// chiuso; `out_data` e `out_len` devono puntare a memoria scrivibile.
+#[no_mangle]
+pub unsafe extern "C" fn pdfalma_document_write(
+    document: *const pdfalma_document,
+    out_data: *mut *mut u8,
+    out_len: *mut usize,
+) -> Status {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        // Gli out-param validi si azzerano subito, anche se l'altro è nullo.
+        // SAFETY: ogni out-param non nullo punta a memoria scrivibile per contratto.
+        unsafe {
+            if !out_len.is_null() {
+                *out_len = 0;
+            }
+            if !out_data.is_null() {
+                *out_data = std::ptr::null_mut();
+            }
+        }
+
+        if out_data.is_null() || out_len.is_null() {
+            record_error("argomento non valido: puntatore al risultato nullo");
+            return Status::InvalidArgument;
+        }
+
+        if document.is_null() {
+            record_error("argomento non valido: handle nullo");
+            return Status::InvalidArgument;
+        }
+
+        // SAFETY: handle valido e non chiuso per contratto.
+        let document = unsafe { &*document };
+        let bytes: Box<[u8]> = document.document.to_bytes().into_boxed_slice();
+        let len = bytes.len();
+        let data = Box::into_raw(bytes).cast::<u8>();
+
+        // SAFETY: gli out-param sono scrivibili per contratto.
+        unsafe {
+            *out_data = data;
+            *out_len = len;
+        }
+        Status::Ok
+    }));
+
+    if let Ok(status) = outcome {
+        status
+    } else {
+        record_error("errore interno: panico intercettato al confine C");
+        Status::InternalError
+    }
+}
+
+/// Libera un buffer restituito da [`pdfalma_document_write`].
+///
+/// `len` deve essere esattamente il valore scritto dalla `write`: un `len`
+/// diverso corrompe l'allocatore. Il buffer non va liberato con `free()` della
+/// libc; un puntatore `NULL` è un no-op riuscito.
+///
+/// # Safety
+///
+/// `data` deve provenire da [`pdfalma_document_write`] con lo stesso `len` e non
+/// deve essere stato già liberato.
+#[no_mangle]
+pub unsafe extern "C" fn pdfalma_buffer_free(data: *mut u8, len: usize) {
+    if data.is_null() {
+        return;
+    }
+
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: buffer restituito da `pdfalma_document_write` e liberato una volta.
+        let slice = std::ptr::slice_from_raw_parts_mut(data, len);
+        drop(unsafe { Box::from_raw(slice) });
+    }));
+
+    if outcome.is_err() {
+        // Il contratto `void` non ha un canale per segnalare il panico.
+    }
+}
+
 fn record_error(message: &str) {
     let Ok(text) = CString::new(message) else {
         return;
@@ -287,9 +374,10 @@ fn record_error(message: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        pdfalma_check_header, pdfalma_clear_error, pdfalma_document_close,
-        pdfalma_document_object_count, pdfalma_document_open, pdfalma_last_error, pdfalma_version,
-        record_error, Status, LAST_ERROR, UNAVAILABLE_STATE_TEXT, VERSION_TEXT,
+        pdfalma_buffer_free, pdfalma_check_header, pdfalma_clear_error, pdfalma_document_close,
+        pdfalma_document_object_count, pdfalma_document_open, pdfalma_document_write,
+        pdfalma_last_error, pdfalma_version, record_error, Status, LAST_ERROR,
+        UNAVAILABLE_STATE_TEXT, VERSION_TEXT,
     };
     use std::ffi::CStr;
 
@@ -601,5 +689,77 @@ mod tests {
 
         // Assert
         assert_eq!(status, Status::Ok);
+    }
+
+    #[test]
+    fn document_write_then_reparse_returns_same_object_count() {
+        // Arrange
+        let bytes = minimal_pdf();
+        let mut document: *mut super::pdfalma_document = std::ptr::null_mut();
+        let opened = unsafe { pdfalma_document_open(bytes.as_ptr(), bytes.len(), &mut document) };
+        let mut data: *mut u8 = std::ptr::null_mut();
+        let mut len = 0_usize;
+
+        // Act
+        let written = unsafe { pdfalma_document_write(document, &mut data, &mut len) };
+        let mut reparsed: *mut super::pdfalma_document = std::ptr::null_mut();
+        let reopened = unsafe { pdfalma_document_open(data, len, &mut reparsed) };
+        let mut count = 0_u64;
+        let counted = unsafe { pdfalma_document_object_count(reparsed, &mut count) };
+        let payload = unsafe { std::slice::from_raw_parts(data, len) }.to_vec();
+
+        // Assert
+        assert_eq!(opened, Status::Ok);
+        assert_eq!(written, Status::Ok);
+        assert!(!data.is_null());
+        assert!(payload.starts_with(b"%PDF-1.4"));
+        assert_eq!(reopened, Status::Ok);
+        assert_eq!(counted, Status::Ok);
+        assert_eq!(count, 2);
+
+        unsafe {
+            pdfalma_document_close(reparsed);
+            pdfalma_buffer_free(data, len);
+            pdfalma_document_close(document);
+        }
+    }
+
+    #[test]
+    fn document_write_with_null_arguments_returns_invalid_argument() {
+        // Arrange
+        let bytes = minimal_pdf();
+        let mut document: *mut super::pdfalma_document = std::ptr::null_mut();
+        let opened = unsafe { pdfalma_document_open(bytes.as_ptr(), bytes.len(), &mut document) };
+        let mut data: *mut u8 = std::ptr::NonNull::<u8>::dangling().as_ptr();
+        let mut len = 7_usize;
+
+        // Act
+        let null_out_data =
+            unsafe { pdfalma_document_write(document, std::ptr::null_mut(), &mut len) };
+        let null_out_len =
+            unsafe { pdfalma_document_write(document, &mut data, std::ptr::null_mut()) };
+        let null_document =
+            unsafe { pdfalma_document_write(std::ptr::null(), &mut data, &mut len) };
+
+        // Assert
+        assert_eq!(opened, Status::Ok);
+        assert_eq!(null_out_data, Status::InvalidArgument);
+        assert_eq!(null_out_len, Status::InvalidArgument);
+        assert_eq!(null_document, Status::InvalidArgument);
+        assert!(data.is_null());
+        assert_eq!(len, 0);
+        assert_eq!(unsafe { pdfalma_document_close(document) }, Status::Ok);
+    }
+
+    #[test]
+    fn buffer_free_with_null_pointer_is_noop() {
+        // Arrange
+        pdfalma_clear_error();
+
+        // Act
+        unsafe { pdfalma_buffer_free(std::ptr::null_mut(), 42) };
+
+        // Assert
+        assert!(pdfalma_last_error().is_null());
     }
 }

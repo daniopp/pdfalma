@@ -1,9 +1,11 @@
 # PdfAlma
 
-**Stato: Fase 1 — parser minimale.** Il core legge header, tabella xref classica (con
+**Stato: Fase 2 — parser + writer.** Il core legge header, tabella xref classica (con
 catena `/Prev`), trailer e oggetti indiretti, compresi gli stream senza filtro e con
-`/FlateDecode`. Non c'è rendering, editing né decifratura: un documento cifrato o un
-costrutto fuori scope restituisce un errore tipizzato, mai un risultato inventato.
+`/FlateDecode`; riscrive inoltre un documento in un PDF autonomo con xref classica
+(`Document::to_bytes`), rileggibile dal parser con oggetti uguali. Non c'è salvataggio
+incrementale, rendering, editing né decifratura: un documento cifrato o un costrutto
+fuori scope restituisce un errore tipizzato, mai un risultato inventato.
 I limiti espliciti sono più sotto. Il README viene aggiornato fase per fase, senza
 anticipare funzionalità che non esistono.
 
@@ -50,7 +52,7 @@ Regole di strato:
 - I binding futuri (JNI, N-API, WASM, Swift/Kotlin) si generano **sopra la C ABI**,
   non duplicando logica.
 
-### C ABI (Fase 1)
+### C ABI (Fase 2)
 
 | Funzione | Contratto |
 |---|---|
@@ -60,6 +62,8 @@ Regole di strato:
 | `pdfalma_status pdfalma_check_header(const uint8_t *data, size_t len)` | Valida il solo magic number `%PDF-x.y`. `data` non deve essere `NULL`; con `len == 0` risponde `PDFALMA_TRUNCATED`. |
 | `pdfalma_status pdfalma_document_open(const uint8_t *data, size_t len, pdfalma_document **out_document)` | Parsa un documento e scrive l'handle opaco in `*out_document`. In errore `*out_document` resta `NULL`, lo stato è `PDFALMA_PARSE_ERROR` e `last_error` ha il dettaglio. |
 | `pdfalma_status pdfalma_document_object_count(const pdfalma_document *document, uint64_t *out_count)` | Numero di oggetti indiretti in uso. Handle o out-param `NULL` → `PDFALMA_INVALID_ARGUMENT`. |
+| `pdfalma_status pdfalma_document_write(const pdfalma_document *document, uint8_t **out_data, size_t *out_len)` | Riscrive il documento in un PDF autonomo (xref classica) e scrive in `*out_data`/`*out_len` un buffer posseduto dal chiamante. Il buffer resta valido anche dopo `close`; va liberato con `pdfalma_buffer_free`. Out-param o handle `NULL` → `PDFALMA_INVALID_ARGUMENT` con gli out-param azzerati. |
+| `void pdfalma_buffer_free(uint8_t *data, size_t len)` | Libera il buffer di `pdfalma_document_write`; `len` deve essere quello restituito dalla `write`. Il buffer **non** va liberato con `free()` della libc. `NULL` è un no-op. |
 | `pdfalma_status pdfalma_document_close(pdfalma_document *document)` | Libera l'handle; `NULL` è un no-op riuscito. Dopo la chiamata il puntatore non è più valido: **il double-close è un errore del chiamante**, documentato come tale. |
 
 Note di contratto:
@@ -78,8 +82,10 @@ Note di contratto:
 - Gli handle `pdfalma_document` sono "owned" dal chiamante: una sola `close` per ogni
   `open` riuscita. Il parser è eager: a `open` riuscita tutti gli oggetti sono già in
   memoria entro i limiti, quindi nessuna chiamata successiva alloca.
+- Il buffer di `pdfalma_document_write` è indipendente dalla vita dell'handle: si libera
+  con `pdfalma_buffer_free` e lo stesso `len` restituito, prima o dopo la `close`.
 
-### Fase 1: cosa è supportato e cosa no
+### Fase 2: cosa è supportato e cosa no
 
 Supportato:
 
@@ -89,10 +95,15 @@ Supportato:
 - oggetti indiretti con tipi `null`, booleani, interi, reali, nomi (con escape `#xx`),
   stringhe letterali ed esadecimali, array, dizionari (ordine preservato), riferimenti;
 - stream con `/Length` intero **diretto**, dati grezzi e filtri: nessuno e
-  `/FlateDecode` (zlib, `miniz_oxide` con limite di output anti-bomba).
+  `/FlateDecode` (zlib, `miniz_oxide` con limite di output anti-bomba);
+- riscrittura completa (`Document::to_bytes`, esposta da `pdfalma_document_write`):
+  output deterministico con xref classica, stream emessi con i byte grezzi originali e
+  `/Length` ricalcolato, trailer senza `Prev`/`XRefStm`/`Encrypt` e `Size` ricalcolato.
+  La riscrittura è dal modello: non preserva la formattazione dell'input.
 
 **Non supportato in questa fase** (errore tipizzato, non interpretazione silenziosa):
 
+- salvataggio incrementale (`/Prev` in output): è la Fase 2b;
 - xref stream e object stream (PDF 1.5+);
 - `/Length` indiretto;
 - filtri diversi da `FlateDecode` (es. `LZWDecode`, `ASCIIHexDecode`, `DCTDecode`) e
@@ -109,7 +120,7 @@ documenti comuni; chi non si fida dell'input li abbassa.
 
 ```
 Cargo.toml                  workspace (resolver 2, edition 2021)
-crates/pdf-core/            core no_std+alloc: oggetti, parser, xref, filtri, limiti
+crates/pdf-core/            core no_std+alloc: oggetti, parser, writer, xref, filtri, limiti
 crates/pdf-ffi/             C ABI (libpdfalma_ffi: staticlib, cdylib, rlib)
 include/pdfalma.h           header C pubblico, da tenere allineato alla ABI
 examples/c-smoke/main.c     consumer C minimale, usato anche dalla CI
@@ -133,22 +144,34 @@ gcc -std=c11 -Wall -Wextra -Werror -I include \
 Output atteso dello smoke (estratto):
 
 ```
-pdfalma 0.1.0
-ok   header valido            status=0
+pdfalma 0.2.0
+ok   header valido              status=0
 ok   nessun errore dopo ok
-ok   header troncato          status=2
-ok   header non valido        status=3
+ok   header troncato            status=2
+ok   header non valido          status=3
 ok   last_error popolato
      last_error: header non valido: atteso il prefisso %PDF-x.y
-ok   puntatore nullo          status=1
+ok   puntatore nullo            status=1
 ok   fixture costruita
-ok   document open            status=0
+ok   document open              status=0
 ok   handle non nullo
-ok   document object count    status=0
+ok   document object count      status=0
 ok   conteggio oggetti
-ok   document close           status=0
-ok   document close NULL      status=0
-ok   open input non PDF       status=6
+ok   object count senza out     status=1
+ok   object count handle nullo  status=1
+ok   document write             status=0
+ok   buffer scritto
+ok   open buffer scritto        status=0
+ok   object count scritto       status=0
+ok   conteggio preservato
+ok   close buffer scritto       status=0
+ok   write handle nullo         status=1
+ok   document close             status=0
+ok   document close NULL        status=0
+ok   open input non PDF         status=6
+ok   handle nullo dopo errore
+ok   last_error dopo parse
+ok   open dati nulli            status=1
 ok   last_error azzerato
 
 smoke C: ok
@@ -160,7 +183,8 @@ smoke C: ok
 |---|---|---|
 | 0 | Scaffold: core no_std, C ABI, header C, CI, smoke C | **completata** |
 | 1 | Parser: lessico, oggetti, xref classica, trailer, stream FlateDecode | **completata** |
-| 2 | Writer: riscrittura e salvataggio incrementale | pianificata |
+| 2 | Writer: riscrittura completa del modello, xref classica in output, C ABI `write` | **completata** |
+| 2b | Salvataggio incrementale: append con `/Prev`, aggiornamento senza riscrittura | pianificata |
 | 3 | Content stream e testo: operatori, estrazione testo, encoding | pianificata |
 | 4 | Rendering: rasterizzazione via [hayro](https://github.com/LaurenzV/hayro) | pianificata |
 | 5 | Editing e form: annotazioni, AcroForm, merge/split | pianificata |

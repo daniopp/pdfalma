@@ -442,3 +442,91 @@ fn object_accessors_return_none_for_other_types() {
     assert!(as_name.is_none());
     assert!(matches!(catalog, Object::Dictionary(_)));
 }
+
+#[test]
+fn parse_prev_chain_reused_generation_returns_newest_object() {
+    // Arrange
+    let base = minimal_builder("", b"BT ET").finish(|_| "<< /Size 5 /Root 1 0 R >>".to_string());
+    let mut bytes = base.bytes;
+
+    let update_offset = bytes.len();
+    bytes.extend_from_slice(b"3 1 obj\n<< /Type /Page /Mark (nuovo) >>\nendobj\n");
+    let update_xref = bytes.len();
+    bytes.extend_from_slice(
+        format!(
+            "xref\n3 1\n{update_offset:010} 00001 n \ntrailer\n<< /Size 5 /Root 1 0 R /Prev {} >>\nstartxref\n{update_xref}\n%%EOF\n",
+            base.xref_offset
+        )
+        .as_bytes(),
+    );
+
+    // Act
+    let document = Document::parse(&bytes, Limits::default()).unwrap();
+
+    // Assert
+    assert_eq!(document.object_count(), 4);
+    assert!(document.get_object(Reference::new(3, 0)).is_none());
+    let updated = document.get_object(Reference::new(3, 1)).unwrap();
+    let mark = updated.as_dictionary().unwrap().get("Mark").unwrap();
+    assert_eq!(mark, &Object::String(b"nuovo".to_vec()));
+}
+
+#[test]
+fn parse_prev_chain_free_entry_shadows_older_object() {
+    // Arrange
+    let base = minimal_builder("", b"BT ET").finish(|_| "<< /Size 5 /Root 1 0 R >>".to_string());
+    let mut bytes = base.bytes;
+
+    let update_xref = bytes.len();
+    bytes.extend_from_slice(
+        format!(
+            "xref\n4 1\n0000000000 00001 f \ntrailer\n<< /Size 5 /Root 1 0 R /Prev {} >>\nstartxref\n{update_xref}\n%%EOF\n",
+            base.xref_offset
+        )
+        .as_bytes(),
+    );
+
+    // Act
+    let document = Document::parse(&bytes, Limits::default()).unwrap();
+
+    // Assert
+    assert_eq!(document.object_count(), 3);
+    assert!(document.get_object(Reference::new(4, 0)).is_none());
+}
+
+#[test]
+fn parse_object_zero_in_use_returns_invalid_xref() {
+    // Arrange
+    let mut bytes = minimal_pdf();
+    let marker = b"0000000000 65535 f";
+    let position = bytes
+        .windows(marker.len())
+        .position(|window| window == marker)
+        .unwrap();
+    bytes[position + marker.len() - 1] = b'n';
+
+    // Act
+    let result = Document::parse(&bytes, Limits::default());
+
+    // Assert
+    assert_eq!(result.unwrap_err(), Error::InvalidXref);
+}
+
+#[test]
+fn parse_real_overflowing_to_infinity_returns_limit_exceeded() {
+    // Arrange
+    let mut body = b"<< /V ".to_vec();
+    body.extend(std::iter::repeat(b'9').take(400));
+    body.extend_from_slice(b".0 >>");
+    let mut builder = PdfBuilder::new();
+    builder.add_object(&body);
+    let bytes = builder
+        .finish(|_| "<< /Size 2 /Root 1 0 R >>".to_string())
+        .bytes;
+
+    // Act
+    let result = Document::parse(&bytes, Limits::default());
+
+    // Assert
+    assert_eq!(result.unwrap_err(), Error::LimitExceeded);
+}

@@ -21,6 +21,7 @@ pub(crate) fn load(
     let mut entries = BTreeMap::new();
     let mut trailer = Dictionary::default();
     let mut visited = BTreeSet::new();
+    let mut shadowed = BTreeSet::new();
     let mut offset = first;
     let mut iterations = 0_usize;
 
@@ -30,7 +31,7 @@ pub(crate) fn load(
         }
         iterations += 1;
 
-        let section = parse_section(data, offset, limits, &mut entries)?;
+        let section = parse_section(data, offset, limits, &mut entries, &mut shadowed)?;
         trailer.extend_missing(&section);
 
         match section.get("Prev") {
@@ -49,6 +50,10 @@ pub(crate) fn load(
         }
     }
 
+    let entries = entries
+        .into_iter()
+        .map(|(object, (generation, offset))| (Reference::new(object, generation), offset))
+        .collect();
     Ok((entries, trailer))
 }
 
@@ -74,7 +79,8 @@ fn parse_section(
     data: &[u8],
     offset: usize,
     limits: &Limits,
-    entries: &mut BTreeMap<Reference, usize>,
+    entries: &mut BTreeMap<u32, (u16, usize)>,
+    shadowed: &mut BTreeSet<u32>,
 ) -> Result<Dictionary, Error> {
     let mut cursor = Cursor::new(data, offset, limits);
     cursor.skip_whitespace()?;
@@ -123,17 +129,26 @@ fn parse_section(
                 b'n' => {
                     let index = u32::try_from(index).map_err(|_| Error::LimitExceeded)?;
                     let object = first.checked_add(index).ok_or(Error::LimitExceeded)?;
+                    if object == 0 {
+                        return Err(Error::InvalidXref);
+                    }
                     let generation = u16::try_from(generation).map_err(|_| Error::InvalidXref)?;
                     let entry_offset =
                         usize::try_from(entry_offset).map_err(|_| Error::InvalidXref)?;
                     if entry_offset >= data.len() {
                         return Err(Error::InvalidXref);
                     }
-                    entries
-                        .entry(Reference::new(object, generation))
-                        .or_insert(entry_offset);
+                    // La sezione più nuova vince: le entry già viste non tornano in gioco.
+                    if shadowed.insert(object) {
+                        entries.insert(object, (generation, entry_offset));
+                    }
                 }
-                b'f' => {}
+                b'f' => {
+                    let index = u32::try_from(index).map_err(|_| Error::LimitExceeded)?;
+                    let object = first.checked_add(index).ok_or(Error::LimitExceeded)?;
+                    // Un oggetto liberato di recente non può risorgere da sezioni più vecchie.
+                    shadowed.insert(object);
+                }
                 _ => return Err(Error::InvalidXref),
             }
         }
