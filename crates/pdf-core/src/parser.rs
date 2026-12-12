@@ -160,9 +160,13 @@ impl<'a> Cursor<'a> {
         let text = core::str::from_utf8(self.data.get(start..self.position).ok_or(Error::Syntax)?)
             .map_err(|_| Error::Syntax)?;
         if real {
-            text.parse::<f64>()
-                .map(Number::Real)
-                .map_err(|_| Error::Syntax)
+            let value = text.parse::<f64>().map_err(|_| Error::Syntax)?;
+            // Un letterale che sborda in `inf` non è rappresentabile nel modello.
+            if value.is_finite() {
+                Ok(Number::Real(value))
+            } else {
+                Err(Error::LimitExceeded)
+            }
         } else {
             text.parse::<i64>()
                 .map(Number::Integer)

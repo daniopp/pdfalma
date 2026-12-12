@@ -167,6 +167,31 @@ int main(void)
                   pdfalma_document_object_count(NULL, &objects),
                   PDFALMA_INVALID_ARGUMENT);
 
+    uint8_t *written = NULL;
+    size_t written_len = 0;
+    expect_status("document write",
+                  pdfalma_document_write(document, &written, &written_len),
+                  PDFALMA_OK);
+    expect_true("buffer scritto", written != NULL && written_len > 0);
+
+    pdfalma_document *rewritten = NULL;
+    expect_status("open buffer scritto",
+                  pdfalma_document_open(written, written_len, &rewritten),
+                  PDFALMA_OK);
+    uint64_t rewritten_objects = 0;
+    expect_status("object count scritto",
+                  pdfalma_document_object_count(rewritten, &rewritten_objects),
+                  PDFALMA_OK);
+    expect_true("conteggio preservato", rewritten_objects == objects);
+    expect_status("close buffer scritto", pdfalma_document_close(rewritten), PDFALMA_OK);
+
+    pdfalma_buffer_free(written, written_len);
+    written = NULL;
+    written_len = 0;
+    expect_status("write handle nullo", pdfalma_document_write(NULL, &written, &written_len),
+                  PDFALMA_INVALID_ARGUMENT);
+    pdfalma_buffer_free(NULL, 0);
+
     expect_status("document close", pdfalma_document_close(document), PDFALMA_OK);
     expect_status("document close NULL", pdfalma_document_close(NULL), PDFALMA_OK);
 

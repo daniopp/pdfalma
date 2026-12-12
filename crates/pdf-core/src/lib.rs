@@ -1,11 +1,13 @@
 #![no_std]
 #![forbid(unsafe_code)]
-//! Core di `PdfAlma`: parsing PDF in Rust puro, senza `std` e con solo `alloc`.
+//! Core di `PdfAlma`: parsing e riscrittura PDF in Rust puro, senza `std` e con solo `alloc`.
 //!
-//! Fase 1 copre header, xref table classica, trailer, oggetti indiretti e stream
-//! senza filtri o con `FlateDecode`. Restano fuori scope xref stream, object
-//! stream, predictor, `/Length` indiretto, cifratura e rendering: ogni costrutto
-//! non supportato restituisce un [`Error`] dedicato invece di indovinare.
+//! Fase 2 copre header, xref table classica, trailer, oggetti indiretti e stream
+//! senza filtri o con `FlateDecode`, più la riscrittura completa in un PDF
+//! autonomo ([`Document::to_bytes`], xref classica). Restano fuori scope xref
+//! stream, object stream, predictor, `/Length` indiretto, salvataggio
+//! incrementale, cifratura e rendering: ogni costrutto non supportato
+//! restituisce un [`Error`] dedicato invece di indovinare.
 
 extern crate alloc;
 
@@ -16,6 +18,7 @@ mod header;
 mod limits;
 mod object;
 mod parser;
+mod writer;
 mod xref;
 
 pub use document::Document;
@@ -27,7 +30,7 @@ pub use object::{Dictionary, Name, Object, Reference, Stream};
 /// Versione del core come `(major, minor, patch)`.
 ///
 /// Deve restare allineata a `[workspace.package].version`; un test lo verifica.
-pub const VERSION: (u32, u32, u32) = (0, 1, 0);
+pub const VERSION: (u32, u32, u32) = (0, 2, 0);
 
 /// Valida il magic number `%PDF-x.y` in testa a un documento.
 ///
