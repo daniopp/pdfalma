@@ -1,10 +1,11 @@
 # PdfAlma
 
-**Stato: Fase 0 — scaffold.** Questo repository contiene solo lo scheletro compilabile
-(core Rust + C ABI + CI + smoke test). **Non è ancora un parser PDF**: l'unica cosa
-che sa fare è riconoscere il magic number `%PDF-x.y`. Nessun oggetto, stream, font o
-pagina viene interpretato. Il README sarà aggiornato fase per fase, senza anticipare
-funzionalità che non esistono.
+**Stato: Fase 1 — parser minimale.** Il core legge header, tabella xref classica (con
+catena `/Prev`), trailer e oggetti indiretti, compresi gli stream senza filtro e con
+`/FlateDecode`. Non c'è rendering, editing né decifratura: un documento cifrato o un
+costrutto fuori scope restituisce un errore tipizzato, mai un risultato inventato.
+I limiti espliciti sono più sotto. Il README viene aggiornato fase per fase, senza
+anticipare funzionalità che non esistono.
 
 Progetto di studio, licenza `MIT OR Apache-2.0`, manutenuto da [daniopp](https://github.com/daniopp).
 
@@ -12,8 +13,9 @@ Progetto di studio, licenza `MIT OR Apache-2.0`, manutenuto da [daniopp](https:/
 
 PdfAlma vuole diventare una libreria PDF in Rust puro con un **unico contratto binario
 (C ABI) verso tutti i client**: server, desktop, web (WASM) e mobile. Il core resta
-`no_std` e senza dipendenze, così lo stesso codice può girare su un backend, in un
-`staticlib` linkato a un'app nativa, o compilato a WASM per il browser.
+`no_std` + `alloc` e con una sola dipendenza pure-Rust (`miniz_oxide`, per
+`/FlateDecode`), così lo stesso codice può girare su un backend, in un `staticlib`
+linkato a un'app nativa, o compilato a WASM per il browser.
 
 Il livello dichiarato è **studio**: l'obiettivo è capire il formato PDF implementandolo
 da zero e documentando le scelte, non competere con i motori maturi elencati più sotto.
@@ -32,23 +34,23 @@ da zero e documentando le scelte, non competere con i motori maturi elencati pi�
             └──────────────┬───────────────┘
                            │ API Rust pura
             ┌──────────────▼───────────────┐
-            │  crates/pdf-core             │  #![no_std]
-            │  parsing, zero dipendenze    │  #![forbid(unsafe_code)]
+            │  crates/pdf-core             │  #![no_std] + alloc
+            │  parsing, miniz_oxide        │  #![forbid(unsafe_code)]
             └──────────────────────────────┘
 ```
 
 Regole di strato:
 
-- **`pdf-core`** — logica PDF, `#![no_std]`, `#![forbid(unsafe_code)]`, nessuna
-  dipendenza esterna, errori tipizzati senza allocazione. Qui vive tutto ciò che è
-  portabile.
+- **`pdf-core`** — logica PDF, `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`,
+  errori tipizzati. L'unica dipendenza è `miniz_oxide` (`default-features = false`),
+  puro Rust e compatibile `no_std`. Qui vive tutto ciò che è portabile.
 - **`pdf-ffi`** — sottile, non prende decisioni di parsing: converte errori in codici
   C, gestisce il messaggio d'errore per thread e impedisce che un panico attraversi il
   confine C. È l'unico punto in cui serve `std`.
 - I binding futuri (JNI, N-API, WASM, Swift/Kotlin) si generano **sopra la C ABI**,
   non duplicando logica.
 
-### C ABI (Fase 0)
+### C ABI (Fase 1)
 
 | Funzione | Contratto |
 |---|---|
@@ -56,6 +58,9 @@ Regole di strato:
 | `const char *pdfalma_last_error(void)` | Ultimo messaggio del **thread corrente**, o `NULL` se non c'è errore. Valido fino alla prossima chiamata che lo sostituisce o lo azzera **sullo stesso thread**. In caso di panico interno restituisce una stringa statica di errore: `NULL` significa sempre e solo "nessun errore". |
 | `void pdfalma_clear_error(void)` | Azzera il messaggio del thread corrente; se lo stato non è scrivibile (panico interno intercettato) è un no-op e l'errore precedente resta invariato. |
 | `pdfalma_status pdfalma_check_header(const uint8_t *data, size_t len)` | Valida il solo magic number `%PDF-x.y`. `data` non deve essere `NULL`; con `len == 0` risponde `PDFALMA_TRUNCATED`. |
+| `pdfalma_status pdfalma_document_open(const uint8_t *data, size_t len, pdfalma_document **out_document)` | Parsa un documento e scrive l'handle opaco in `*out_document`. In errore `*out_document` resta `NULL`, lo stato è `PDFALMA_PARSE_ERROR` e `last_error` ha il dettaglio. |
+| `pdfalma_status pdfalma_document_object_count(const pdfalma_document *document, uint64_t *out_count)` | Numero di oggetti indiretti in uso. Handle o out-param `NULL` → `PDFALMA_INVALID_ARGUMENT`. |
+| `pdfalma_status pdfalma_document_close(pdfalma_document *document)` | Libera l'handle; `NULL` è un no-op riuscito. Dopo la chiamata il puntatore non è più valido: **il double-close è un errore del chiamante**, documentato come tale. |
 
 Note di contratto:
 
@@ -70,12 +75,41 @@ Note di contratto:
   nemmeno conservarne il puntatore oltre il tempo documentato.
 - Il contenimento dei panici assume `panic = "unwind"` (default di Cargo): con
   `panic = "abort"` non esiste punto di cattura e il processo terminerebbe.
+- Gli handle `pdfalma_document` sono "owned" dal chiamante: una sola `close` per ogni
+  `open` riuscita. Il parser è eager: a `open` riuscita tutti gli oggetti sono già in
+  memoria entro i limiti, quindi nessuna chiamata successiva alloca.
+
+### Fase 1: cosa è supportato e cosa no
+
+Supportato:
+
+- header `%PDF-x.y`, `startxref`, tabella xref classica con sottosezioni, catena
+  `/Prev` con limite di iterazioni e rilevamento di cicli;
+- trailer fuso (`Root`, `Size`, `Prev`, `Encrypt` rilevato e rifiutato);
+- oggetti indiretti con tipi `null`, booleani, interi, reali, nomi (con escape `#xx`),
+  stringhe letterali ed esadecimali, array, dizionari (ordine preservato), riferimenti;
+- stream con `/Length` intero **diretto**, dati grezzi e filtri: nessuno e
+  `/FlateDecode` (zlib, `miniz_oxide` con limite di output anti-bomba).
+
+**Non supportato in questa fase** (errore tipizzato, non interpretazione silenziosa):
+
+- xref stream e object stream (PDF 1.5+);
+- `/Length` indiretto;
+- filtri diversi da `FlateDecode` (es. `LZWDecode`, `ASCIIHexDecode`, `DCTDecode`) e
+  predictor PNG/TIFF in `/DecodeParms`;
+- documenti cifrati (`/Encrypt` → `Error::Encrypted`);
+- content stream, testo, font, rendering, editing e firme.
+
+[`Limits`](crates/pdf-core/src/limits.rs) rende configurabili i limiti anti-bomba:
+oggetti massimi, entry xref massime, dimensione massima di un oggetto e di uno stream
+decodificato, profondità di annidamento e iterazioni `/Prev`. I default sono tarati su
+documenti comuni; chi non si fida dell'input li abbassa.
 
 ## Struttura del repository
 
 ```
 Cargo.toml                  workspace (resolver 2, edition 2021)
-crates/pdf-core/            core no_std: versione, errori, validazione header
+crates/pdf-core/            core no_std+alloc: oggetti, parser, xref, filtri, limiti
 crates/pdf-ffi/             C ABI (libpdfalma_ffi: staticlib, cdylib, rlib)
 include/pdfalma.h           header C pubblico, da tenere allineato alla ABI
 examples/c-smoke/main.c     consumer C minimale, usato anche dalla CI
@@ -107,6 +141,14 @@ ok   header non valido        status=3
 ok   last_error popolato
      last_error: header non valido: atteso il prefisso %PDF-x.y
 ok   puntatore nullo          status=1
+ok   fixture costruita
+ok   document open            status=0
+ok   handle non nullo
+ok   document object count    status=0
+ok   conteggio oggetti
+ok   document close           status=0
+ok   document close NULL      status=0
+ok   open input non PDF       status=6
 ok   last_error azzerato
 
 smoke C: ok
@@ -117,7 +159,7 @@ smoke C: ok
 | Fase | Contenuto | Stato |
 |---|---|---|
 | 0 | Scaffold: core no_std, C ABI, header C, CI, smoke C | **completata** |
-| 1 | Parser: lessico, oggetti, xref (classica e stream), trailer | pianificata |
+| 1 | Parser: lessico, oggetti, xref classica, trailer, stream FlateDecode | **completata** |
 | 2 | Writer: riscrittura e salvataggio incrementale | pianificata |
 | 3 | Content stream e testo: operatori, estrazione testo, encoding | pianificata |
 | 4 | Rendering: rasterizzazione via [hayro](https://github.com/LaurenzV/hayro) | pianificata |

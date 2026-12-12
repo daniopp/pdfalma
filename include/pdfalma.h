@@ -23,8 +23,12 @@ typedef enum pdfalma_status {
     PDFALMA_TRUNCATED = 2,
     PDFALMA_INVALID_HEADER = 3,
     PDFALMA_UNSUPPORTED = 4,
-    PDFALMA_INTERNAL_ERROR = 5
+    PDFALMA_INTERNAL_ERROR = 5,
+    PDFALMA_PARSE_ERROR = 6
 } pdfalma_status;
+
+/* Handle opaco a un documento aperto; nessun campo è ispezionabile. */
+typedef struct pdfalma_document pdfalma_document;
 
 /* Stringa statica terminata da NUL, mai NULL, valida per tutto il processo. */
 const char *pdfalma_version(void);
@@ -38,6 +42,17 @@ void pdfalma_clear_error(void);
 
 /* Valida solo il magic number %PDF-x.y; nessun oggetto PDF viene interpretato. */
 pdfalma_status pdfalma_check_header(const uint8_t *data, size_t len);
+
+/* Apre un documento: in errore *out_document resta NULL e last_error è popolato. */
+pdfalma_status pdfalma_document_open(const uint8_t *data, size_t len,
+                                     pdfalma_document **out_document);
+
+/* Scrive il numero di oggetti indiretti del documento. */
+pdfalma_status pdfalma_document_object_count(const pdfalma_document *document,
+                                             uint64_t *out_count);
+
+/* Chiude e libera l'handle; NULL è un no-op riuscito, l'handle non è più valido. */
+pdfalma_status pdfalma_document_close(pdfalma_document *document);
 
 #ifdef __cplusplus
 }

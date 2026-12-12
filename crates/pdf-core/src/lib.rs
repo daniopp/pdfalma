@@ -1,16 +1,28 @@
 #![no_std]
 #![forbid(unsafe_code)]
-//! Core di `PdfAlma`: parsing PDF in Rust puro, senza `std` e senza dipendenze.
+//! Core di `PdfAlma`: parsing PDF in Rust puro, senza `std` e con solo `alloc`.
 //!
-//! Fase 0 espone solo la versione e la validazione dell'header `%PDF-x.y`;
-//! nessun oggetto PDF viene interpretato. Le fasi successive aggiungono
-//! parser, writer, content stream e rendering mantenendo questa API no-alloc.
+//! Fase 1 copre header, xref table classica, trailer, oggetti indiretti e stream
+//! senza filtri o con `FlateDecode`. Restano fuori scope xref stream, object
+//! stream, predictor, `/Length` indiretto, cifratura e rendering: ogni costrutto
+//! non supportato restituisce un [`Error`] dedicato invece di indovinare.
 
+extern crate alloc;
+
+mod document;
 mod error;
+mod filters;
 mod header;
+mod limits;
+mod object;
+mod parser;
+mod xref;
 
+pub use document::Document;
 pub use error::Error;
 pub use header::HeaderVersion;
+pub use limits::Limits;
+pub use object::{Dictionary, Name, Object, Reference, Stream};
 
 /// Versione del core come `(major, minor, patch)`.
 ///
