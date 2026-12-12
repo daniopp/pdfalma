@@ -1,6 +1,7 @@
 //! Limiti anti-bomba applicati dal parser.
 
-/// Limiti configurabili che il parser applica prima di allocare o iterare.
+/// Limiti configurabili che il parser applica mentre accumula: un oggetto non
+/// può crescere oltre il budget dichiarato, qualunque sia il tipo incontrato.
 ///
 /// I default sono pensati per documenti comuni; un chiamante che si fida
 /// dell'input può alzarli, uno che non si fida deve abbassarli.

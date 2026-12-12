@@ -170,10 +170,19 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    /// Verifica il budget di byte consumati dall'oggetto in costruzione.
+    fn check_object_budget(&self) -> Result<(), Error> {
+        if self.position.saturating_sub(self.origin) > self.limits.max_object_size {
+            return Err(Error::LimitExceeded);
+        }
+        Ok(())
+    }
+
     fn parse_name(&mut self) -> Result<Name, Error> {
         self.advance(1)?;
         let mut text = String::new();
         while let Some(byte) = self.peek() {
+            self.check_object_budget()?;
             if !is_regular(byte) {
                 break;
             }
@@ -195,9 +204,7 @@ impl<'a> Cursor<'a> {
         let mut bytes = Vec::new();
         let mut depth = 1_u32;
         loop {
-            if self.position.saturating_sub(self.origin) > self.limits.max_object_size {
-                return Err(Error::LimitExceeded);
-            }
+            self.check_object_budget()?;
             let byte = self.peek().ok_or(Error::UnexpectedEndOfInput)?;
             self.advance(1)?;
             match byte {
@@ -249,6 +256,7 @@ impl<'a> Cursor<'a> {
         let mut bytes = Vec::new();
         let mut pending: Option<u8> = None;
         loop {
+            self.check_object_budget()?;
             self.skip_whitespace()?;
             match self.peek().ok_or(Error::UnexpectedEndOfInput)? {
                 b'>' => {
@@ -349,9 +357,7 @@ impl<'a> Cursor<'a> {
         if depth > self.limits.max_nesting_depth {
             return Err(Error::LimitExceeded);
         }
-        if self.position.saturating_sub(self.origin) > self.limits.max_object_size {
-            return Err(Error::LimitExceeded);
-        }
+        self.check_object_budget()?;
         self.skip_whitespace()?;
         match self.peek().ok_or(Error::UnexpectedEndOfInput)? {
             b'n' => {
@@ -527,6 +533,11 @@ mod tests {
         cursor.parse_object(0)
     }
 
+    fn parse_direct_with(input: &[u8], limits: Limits) -> Result<Object, Error> {
+        let mut cursor = super::Cursor::new(input, 0, &limits);
+        cursor.parse_object(0)
+    }
+
     #[test]
     fn parse_object_scalar_types_returns_typed_values() {
         // Arrange
@@ -609,5 +620,74 @@ mod tests {
 
         // Assert
         assert!(results.iter().all(Result::is_err));
+    }
+
+    #[test]
+    fn parse_name_beyond_budget_returns_limit_exceeded() {
+        // Arrange
+        let mut input: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        input.push(b'/');
+        input.extend(core::iter::repeat(b'A').take(12));
+        let limits = Limits {
+            max_object_size: 8,
+            ..Limits::default()
+        };
+
+        // Act
+        let result = parse_direct_with(&input, limits);
+
+        // Assert
+        assert_eq!(result, Err(Error::LimitExceeded));
+    }
+
+    #[test]
+    fn parse_hex_string_beyond_budget_returns_limit_exceeded() {
+        // Arrange
+        let mut input: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        input.push(b'<');
+        input.extend(core::iter::repeat(b'4').take(11));
+        input.push(b'>');
+        let limits = Limits {
+            max_object_size: 8,
+            ..Limits::default()
+        };
+
+        // Act
+        let result = parse_direct_with(&input, limits);
+
+        // Assert
+        assert_eq!(result, Err(Error::LimitExceeded));
+    }
+
+    #[test]
+    fn parse_name_at_budget_boundary_is_accepted() {
+        // Arrange
+        let input = b"/ABCDEFG";
+        let limits = Limits {
+            max_object_size: 8,
+            ..Limits::default()
+        };
+
+        // Act
+        let result = parse_direct_with(input, limits);
+
+        // Assert
+        assert!(matches!(result, Ok(Object::Name(_))));
+    }
+
+    #[test]
+    fn parse_hex_string_at_budget_boundary_is_accepted() {
+        // Arrange
+        let input = b"<414243>";
+        let limits = Limits {
+            max_object_size: 8,
+            ..Limits::default()
+        };
+
+        // Act
+        let result = parse_direct_with(input, limits);
+
+        // Assert
+        assert_eq!(result, Ok(Object::String(b"ABC".to_vec())));
     }
 }
